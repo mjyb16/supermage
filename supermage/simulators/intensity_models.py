@@ -39,6 +39,35 @@ class ExponentialDisk2D(Module):
         """
         return torch.exp(-R_map / scale)               # (H,W)
 
+class GaussianDisk2D(Module):
+    """Purely radial Gaussian surface-brightness profile of a thin disk.
+
+    ``I(R) = exp[-R^2 / (2*sigma^2)]`` — the normalization is intentionally left to
+    the downstream flux calibration.
+
+    caskade Params: ``sigma_gas`` — the Gaussian width of the gas component [pc].
+    """
+    def __init__(self):
+        super().__init__()
+        self.sig_gas = Param("sigma_gas", None)              # pc
+
+    @forward
+    def brightness(self, R_map, sig_gas = None):
+        """Evaluate ``I(R) = exp[-R^2 / (2*sigma^2)]``.
+
+        Parameters
+        ----------
+        R_map : Tensor
+            Intrinsic radii [pc]; any shape (typically ``(H, W)``).
+        sig_gas : optional
+            The Gaussian width [pc], filled by caskade.
+
+        Returns
+        -------
+        Tensor
+            Relative brightness, same shape as ``R_map``.
+        """
+        return torch.exp(-R_map**2 / sig_gas**2 / 2)             # (H,W)
 
 def cutoff(r, start, end, device = "cuda"):
     """Boolean mask that zeroes a surface-brightness profile inside an annulus.
