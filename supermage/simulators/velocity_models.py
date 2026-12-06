@@ -1313,6 +1313,52 @@ class GasSelfGrav(Module):
         vcsqr=prefac*endfac
         return torch.sqrt(vcsqr)
 
+class GaussianSelfGrav(Module):
+    """Self-gravity of a razor-thin Gaussian gas disk.
+
+    caskade Params: ``m_gas`` (``log10`` of the total gas mass [M_sun]) and
+    the shared ``scale`` [pc].
+
+    Parameters
+    ----------
+    intensity_model : Module
+        Model exposing a ``scale`` Param (e.g.
+        :class:`supermage.simulators.intensity_models.ExponentialDisk2D`);
+        its ``scale`` is reused as this module's scale length.
+    device, dtype :
+        Unused directly (kept for interface symmetry with other velocity
+        models).
+    """
+    
+    def __init__(self,intensity_model,device,dtype):
+        super().__init__("GaussianSelfGrav")
+        self.sig_gas = intensity_model.sig_gas
+        self.m_gas = Param("m_gas",  shape=())
+
+    @forward
+    def velocity(self, R_flat, m_gas = None, sig_gas = None, G=0.004301):
+        """Circular velocity of the gas disk at radii ``R_flat`` [pc].
+
+        Parameters
+        ----------
+        R_flat : Tensor
+            Radii [pc]; any shape.
+        m_gas, sig_gas : optional
+            caskade Params (``log10`` gas mass, Gaussian width in pc).
+        G : float, optional
+            Gravitational constant [pc (km/s)^2 / M_sun].
+
+        Returns
+        -------
+        Tensor
+            ``v_circ(R)`` [km/s], same shape as ``R_flat``.
+        """
+        x=R_flat**2/(4*sig_gas**2)
+        ## based on eqn 8.74 in "Dynamics and Astrophysics of Galaxies" by Bovy 
+        prefac = G*(10**m_gas)/sig_gas*math.sqrt(2 * math.pi)*x
+        endfac = torch.special.i0e(x) - torch.special.i1e(x)
+        vcsqr=prefac*endfac
+        return torch.sqrt(vcsqr)
 
 # --------------------------
 # Composable mass models
