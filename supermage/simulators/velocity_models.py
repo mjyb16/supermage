@@ -13,9 +13,10 @@ MGE amplitudes with a precomputed ridge-regression projector
 (:class:`PrecomputedMGEProjector`), so the sampler sees the profile's natural
 parameters instead of raw per-Gaussian amplitudes.
 
-:class:`GasSelfGrav` adds the self-gravity of an exponential gas disk and
-:class:`QuadratureVelocitySum` composes several mass components by adding
-their circular velocities in quadrature.
+:class:`GasSelfGrav` adds the self-gravity of an exponential gas disk,
+:class:`GaussianGasSelfGrav` / :class:`SersicGasSelfGrav` that of a Gaussian /
+Sersic razor-thin gas disk, and :class:`QuadratureVelocitySum` composes
+several mass components by adding their circular velocities in quadrature.
 
 Unit conventions
 ----------------
@@ -47,7 +48,10 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 from torch.nn.functional import conv2d, avg_pool2d
 from functools import lru_cache
+from fractions import Fraction
 import math
+
+from .intensity_models import sersic_b_n
 
 
 @lru_cache(maxsize=None)
@@ -1313,36 +1317,118 @@ class GasSelfGrav(Module):
         vcsqr=prefac*endfac
         return torch.sqrt(vcsqr)
 
-class GaussianSelfGrav(Module):
+
+# ---------------------------------------------------------
+# Razor-thin Gaussian disk
+# ---------------------------------------------------------
+def _i0e_minus_i1e_asymptotic_coeffs(n_terms):
+    """Exact coefficients ``c_k`` of the large-``x`` expansion
+
+    ``i0e(x) - i1e(x) ~ (2 pi x)^(-1/2) / (2 x) * sum_k c_k x^(-k)``
+
+    (``c = 1, 3/8, 45/128, ...``), from the Hankel expansions of
+    ``I_0``/``I_1`` in rational arithmetic.
+    """
+    def a(nu, k):
+        r = Fraction(1)
+        for j in range(1, k + 1):
+            r *= Fraction(4 * nu * nu - (2 * j - 1) ** 2, 8 * j)
+        return r
+    return tuple(
+        float(2 * (-1) ** (k + 1) * (a(0, k + 1) - a(1, k + 1)))
+        for k in range(n_terms)
+    )
+
+
+_GAUSS_DISK_ASYM_COEFFS = _i0e_minus_i1e_asymptotic_coeffs(21)
+# Bessel -> asymptotic switch in x = R^2 / (4 sigma^2).  The Bessel form loses
+# ~ 2 x eps (value) / ~ 8 x eps (gradient) to the i0e - i1e cancellation, the
+# 21-term asymptotic series is accurate to ~ exp(-2 x) (floored at eps).  The
+# crossover therefore depends on the dtype; measured max relative errors on
+# either side of the switch (value / d/dx):
+#   float32, x0 = 10:  Bessel 6e-7 / 1e-5,   series 8e-8 / 5e-7
+#   float64, x0 = 25:  Bessel 1e-14 / 4e-13, series 2e-16 / 2e-15
+_GAUSS_DISK_X_SWITCH = {torch.float32: 10.0, torch.float64: 25.0}
+
+
+def gaussian_disk_vc2_over_R2(R, sigma):
+    """``v_c^2 / (G M R^2)`` of a razor-thin Gaussian disk.
+
+    For ``Sigma(R) = M / (2 pi sigma^2) * exp(-R^2 / (2 sigma^2))`` the exact
+    rotation curve is ``v_c^2 = sqrt(2 pi) G M / sigma * x * [I0e(x) -
+    I1e(x)]`` with ``x = R^2 / (4 sigma^2)``.  The ``R^2`` is divided out so
+    the result is finite at ``R = 0``; at large ``x`` the Bessel difference
+    is replaced by its asymptotic series.
+
+    Parameters
+    ----------
+    R : Tensor
+        Radii [pc].
+    sigma : Tensor or float
+        Gaussian width(s) [pc]; broadcasts against ``R``.
+
+    Returns
+    -------
+    Tensor
+        ``v_c^2 / (G M R^2)`` [pc^-3].
+    """
+    x0 = _GAUSS_DISK_X_SWITCH.get(R.dtype, 25.0)
+    x = (R / (2.0 * sigma)) ** 2
+    far = x > x0
+
+    # near branch (x clamped so the unused side stays finite for autograd)
+    x_n = torch.clamp(x, max=x0)
+    h_near = (math.sqrt(2.0 * math.pi) / 4.0) * (
+        torch.special.i0e(x_n) - torch.special.i1e(x_n)
+    ) / sigma ** 3
+
+    # far branch: Horner in t = 1/x = 4 sigma^2 / R^2
+    t = 1.0 / torch.clamp(x, min=x0)
+    poly = torch.zeros_like(t)
+    for c in reversed(_GAUSS_DISK_ASYM_COEFFS):
+        poly = poly * t + c
+    R_f = torch.where(far, R + torch.zeros_like(x), torch.ones_like(x))
+    h_far = poly / R_f ** 3
+
+    return torch.where(far, h_far, h_near)
+
+
+class GaussianGasSelfGrav(Module):
     """Self-gravity of a razor-thin Gaussian gas disk.
 
+    Implements the exact rotation curve of an infinitely thin disk with
+    surface density ``Sigma(R) ∝ exp(-R^2 / (2 sigma^2))``, written with
+    modified Bessel functions (see :func:`gaussian_disk_vc2_over_R2`).  The
+    width is *shared* with the intensity model passed to the constructor
+    (the same caskade Param object), so the surface-brightness profile and
+    the gas mass profile stay consistent during fitting.
+
     caskade Params: ``m_gas`` (``log10`` of the total gas mass [M_sun]) and
-    the shared ``scale`` [pc].
+    the shared ``sigma_gas`` [pc] (attribute ``sig_gas``).
 
     Parameters
     ----------
     intensity_model : Module
-        Model exposing a ``scale`` Param (e.g.
-        :class:`supermage.simulators.intensity_models.ExponentialDisk2D`);
-        its ``scale`` is reused as this module's scale length.
+        Model exposing a ``sig_gas`` Param (e.g.
+        :class:`supermage.simulators.intensity_models.GaussianDisk2D`);
+        it is reused as this module's width.
     device, dtype :
         Unused directly (kept for interface symmetry with other velocity
         models).
     """
-    
-    def __init__(self,intensity_model,device,dtype):
-        super().__init__("GaussianSelfGrav")
+    def __init__(self, intensity_model, device, dtype):
+        super().__init__("GaussianGasSelfGrav")
         self.sig_gas = intensity_model.sig_gas
-        self.m_gas = Param("m_gas",  shape=())
+        self.m_gas = Param("m_gas", shape=())
 
     @forward
-    def velocity(self, R_flat, m_gas = None, sig_gas = None, G=0.004301):
+    def velocity(self, R_flat, m_gas=None, sig_gas=None, G=0.004301):
         """Circular velocity of the gas disk at radii ``R_flat`` [pc].
 
         Parameters
         ----------
         R_flat : Tensor
-            Radii [pc]; any shape.
+            Radii [pc], ``>= 0``; any shape.
         m_gas, sig_gas : optional
             caskade Params (``log10`` gas mass, Gaussian width in pc).
         G : float, optional
@@ -1353,12 +1439,251 @@ class GaussianSelfGrav(Module):
         Tensor
             ``v_circ(R)`` [km/s], same shape as ``R_flat``.
         """
-        x=R_flat**2/(4*sig_gas**2)
-        ## based on eqn 8.74 in "Dynamics and Astrophysics of Galaxies" by Bovy 
-        prefac = G*(10**m_gas)/sig_gas*math.sqrt(2 * math.pi)*x
-        endfac = torch.special.i0e(x) - torch.special.i1e(x)
-        vcsqr=prefac*endfac
-        return torch.sqrt(vcsqr)
+        H = gaussian_disk_vc2_over_R2(R_flat, sig_gas)
+        return R_flat * torch.sqrt(G * 10 ** m_gas * H)
+
+
+GaussianSelfGrav = GaussianGasSelfGrav   # name used on the Hengyue_Gaussian-gas branch
+
+
+# ---------------------------------------------------------
+# Razor-thin Sersic disk: ring-kernel principal-value integral
+# ---------------------------------------------------------
+@lru_cache(maxsize=None)
+def _ring_kernel_nodes(n_inner, power, panel, n_panel, t_max):
+    """Quadrature nodes and kernel values for the thin-disk ring integral.
+
+    With ``t = ln(R'/R)`` the circular velocity of a razor-thin disk is
+    ``v_c^2 = 2 G R * int Sigma(R e^t) k(t) dt``, where the ring kernel
+
+    ``k(t) = e^{2t} [K(m) / (1 + e^t) + E(m) / (1 - e^t)]``,
+    ``1 - m = tanh^2(t/2)``
+
+    depends on ``t`` only.  The nodes cover ``0 < t < t_max`` (the integral
+    is folded onto ``t > 0``): Gauss-Legendre in ``u`` with ``t = u^power``
+    on ``(0, 1)``, which absorbs the ``ln t`` singularity, and
+    Gauss-Legendre panels of width ``panel`` on ``(1, t_max)``.
+
+    Returns
+    -------
+    t, w, k_plus, k_sum : ndarray, float64
+        Nodes, weights, ``k(t)`` and ``k(t) + k(-t)``.  The kernel values are
+        computed with ``mpmath`` because the two terms of the sum cancel to
+        many digits near the pole at ``t = 0``.
+    """
+    import mpmath as mp
+
+    x, w = leggauss(n_inner)
+    u = 0.5 * (x + 1.0)
+    t_in, w_in = u ** power, 0.5 * w * power * u ** (power - 1)
+
+    edges = np.linspace(1.0, t_max, int(math.ceil((t_max - 1.0) / panel)) + 1)
+    x, w = leggauss(n_panel)
+    t_out = np.concatenate(
+        [0.5 * (b - a) * x + 0.5 * (a + b) for a, b in zip(edges[:-1], edges[1:])]
+    )
+    w_out = np.concatenate(
+        [0.5 * (b - a) * w for a, b in zip(edges[:-1], edges[1:])]
+    )
+    t = np.concatenate([t_in, t_out])
+    wt = np.concatenate([w_in, w_out])
+
+    def k(tt):
+        e = mp.exp(tt)
+        m = 1 - mp.tanh(tt / 2) ** 2
+        return e * e * (mp.ellipk(m) / (1 + e) + mp.ellipe(m) / (1 - e))
+
+    with mp.workdps(120):
+        tm = [mp.mpf(float(v)) for v in t]
+        k_plus = np.array([float(k(v)) for v in tm])
+        k_sum = np.array([float(k(v) + k(-v)) for v in tm])
+    return t, wt, k_plus, k_sum
+
+
+class SersicGasSelfGrav(Module):
+    r"""Self-gravity of a razor-thin Sersic gas disk.
+
+    Computes the exact rotation curve of an infinitely thin disk with
+    surface density ``Sigma(R) ∝ exp(-b_n (R / r_e)^(1/n))`` from the
+    ring-kernel integral
+
+    .. math:: v_c^2(R) = 2GR\int_{-\infty}^{\infty}
+              \Sigma(R e^{t})\,k(t)\,dt, \qquad t = \ln(R'/R),
+
+    evaluated as a principal value with a fixed quadrature in ``t`` (see
+    :func:`_ring_kernel_nodes`).  ``r_e`` and ``n`` are *shared* with the
+    intensity model passed to the constructor (the same caskade Param
+    objects), so the surface-brightness profile and the gas mass profile
+    stay consistent during fitting.
+
+    By default ``v_c / R`` is tabulated on ``radius_res`` log-spaced radii
+    and interpolated, as in the stellar MGE models (the table itself is
+    always computed in float64).  With the defaults ``v_c`` is accurate to
+    about 1e-5 for ``0.2 <= n <= 10`` in float32.
+
+    caskade Params: ``m_gas`` (``log10`` of the total gas mass [M_sun]) and
+    the shared ``r_e`` [pc] and ``n``.
+
+    Parameters
+    ----------
+    intensity_model : Module
+        Model exposing ``r_e`` and ``n`` Params (e.g.
+        :class:`supermage.simulators.intensity_models.SersicDisk2D`).
+    device :
+        Device of the precomputed quadrature buffers.
+    dtype :
+        Unused directly (kept for interface symmetry with other velocity
+        models).
+    radius_res : int or None, optional
+        Number of log-spaced radii in the lookup table of ``v_c / R``.
+        ``None`` evaluates the integral at every radius instead (slower for
+        large maps).
+    table_s_min, table_s_max : float, optional
+        Range of the table in units of ``r_e``.  Inside it ``v_c / R`` is
+        held constant; beyond it the curve is Keplerian.
+    n_inner, n_panel : int, optional
+        Gauss-Legendre points on ``0 < t < 1`` and per outer panel.
+    panel : float, optional
+        Width in ``t`` of the outer panels.  Smaller values resolve the
+        sharper profile edge of small ``n``.
+    t_max : float, optional
+        Largest ``|ln(R'/R)|`` included.
+    """
+    def __init__(
+        self,
+        intensity_model,
+        device,
+        dtype,
+        *,
+        radius_res: Optional[int] = 4096,
+        table_s_min: float = 1.0e-5,
+        table_s_max: float = 1.0e5,
+        n_inner: int = 32,
+        n_panel: int = 8,
+        panel: float = 0.5,
+        t_max: float = math.log(1.0e12),
+    ):
+        super().__init__("SersicGasSelfGrav")
+        self.r_e = intensity_model.r_e
+        self.n = intensity_model.n
+        self.m_gas = Param("m_gas", shape=())
+
+        nodes = _ring_kernel_nodes(int(n_inner), 6, float(panel), int(n_panel), float(t_max))
+        self._t, self._w, self._k_plus, self._k_sum = (
+            torch.tensor(a, dtype=torch.float64, device=torch.device(device))
+            for a in nodes
+        )
+        self._max_chunk_elems = 2 ** 24
+
+        self.radius_res = radius_res
+        if radius_res is not None:
+            self._s_table = torch.tensor(
+                np.geomspace(table_s_min, table_s_max, int(radius_res)),
+                dtype=torch.float64,
+                device=torch.device(device),
+            )
+
+    def _omega(self, R, GM, r_e, n):
+        """``v_c / R`` from the ring integral at radii ``R`` [pc]."""
+        t, w, k_plus, k_sum = (
+            a.to(device=R.device, dtype=R.dtype)
+            for a in (self._t, self._w, self._k_plus, self._k_sum)
+        )
+        b_n = sersic_b_n(n).to(R.dtype)
+        # ln[M_gas / (2 pi Sigma_0 r_e^2)] = ln[n Gamma(2n) / b_n^(2n)]
+        ln_total = torch.log(n) + torch.lgamma(2.0 * n) - 2.0 * n * torch.log(b_n)
+
+        # Exponents are assembled in log space and clamped: exp(t/n) and
+        # s^(1/n) overflow float32 for small n, and inf * 0 would turn the
+        # gradients into NaN.
+        x = t / n
+        ln_two_sinh = x + torch.log(-torch.expm1(-2.0 * x))   # ln(e^x - e^-x)
+        ln_b = torch.log(b_n)
+
+        s_flat = (R / r_e).reshape(-1)
+        step = max(1, self._max_chunk_elems // t.numel())
+        chunks = []
+        for i in range(0, s_flat.numel(), step):
+            s = s_flat[i:i + step][:, None]
+            pos = s > 0
+            ln_a = ln_b + torch.log(torch.where(pos, s, torch.ones_like(s))) / n
+            arg_minus = torch.exp(torch.clamp(ln_a - x, max=80.0))
+            arg_diff = torch.exp(torch.clamp(ln_a + ln_two_sinh, max=80.0))
+            arg_minus = torch.where(pos, arg_minus, torch.zeros_like(arg_minus))
+            arg_diff = torch.where(pos, arg_diff, torch.zeros_like(arg_diff))
+            # Sigma(R e^-t) k(-t) + Sigma(R e^t) k(t), in units of Sigma_0
+            sigma_minus = torch.exp(-arg_minus)
+            chunks.append(
+                (sigma_minus * (k_sum + torch.expm1(-arg_diff) * k_plus) * w).sum(-1)
+            )
+        integral = torch.cat(chunks).reshape(R.shape)
+
+        # v_c^2 / R^2 = 2 G Sigma_0 * integral / R,  with R = s r_e
+        w2 = GM / (math.pi * r_e ** 3) * torch.exp(-ln_total) * integral
+        ok = (w2 > 0) & (R > 0)
+        R_safe = torch.where(ok, R / r_e, torch.ones_like(R))
+        w2 = torch.where(ok, w2, torch.ones_like(w2)) / R_safe
+        return torch.where(ok, torch.sqrt(w2), torch.zeros_like(w2))
+
+    @forward
+    def velocity(self, R_flat, m_gas=None, r_e=None, n=None, G=0.004301):
+        """Circular velocity of the gas disk at radii ``R_flat`` [pc].
+
+        Parameters
+        ----------
+        R_flat : Tensor
+            Radii [pc], ``>= 0``; any shape.
+        m_gas, r_e, n : optional
+            caskade Params (``log10`` gas mass, half-light radius in pc,
+            Sersic index).
+        G : float, optional
+            Gravitational constant [pc (km/s)^2 / M_sun].
+
+        Returns
+        -------
+        Tensor
+            ``v_circ(R)`` [km/s], same shape as ``R_flat``.
+        """
+        GM = G * 10 ** m_gas
+        if self.radius_res is None:
+            return R_flat * self._omega(R_flat, GM, r_e, n)
+
+        # Catmull-Rom (C^1 cubic) interpolation of v_c / R on a uniform grid
+        # in ln(R / r_e): the index is computed directly (no searchsorted)
+        # and, unlike linear interpolation, the derivative with respect to
+        # R / r_e (hence r_e) is accurate too.
+        # The table is filled in float64 whatever the working dtype (it is
+        # only ``radius_res`` radii): in float32 the integral loses accuracy
+        # at very small and very large R / r_e.
+        s_tab64 = self._s_table.to(device=R_flat.device)
+        r_e64, n64 = r_e.to(torch.float64), n.to(torch.float64)
+        omega_tab = self._omega(
+            s_tab64 * r_e64, GM.to(torch.float64), r_e64, n64
+        ).to(R_flat.dtype)
+        s_tab = s_tab64.to(R_flat.dtype)
+        N = s_tab.numel()
+        ln0 = math.log(float(self._s_table[0]))
+        dln = (math.log(float(self._s_table[-1])) - ln0) / (N - 1)
+        s_map = R_flat / r_e
+        u = (torch.log(torch.clamp(s_map, min=s_tab[0])) - ln0) / dln
+        u = torch.clamp(u, min=0.0, max=float(N - 1))
+        i1 = torch.clamp(torch.floor(u.detach()), max=float(N - 2)).long()
+        t = u - i1
+        p0 = omega_tab[torch.clamp(i1 - 1, min=0)]
+        p1 = omega_tab[i1]
+        p2 = omega_tab[i1 + 1]
+        p3 = omega_tab[torch.clamp(i1 + 2, max=N - 1)]
+        omega = 0.5 * (
+            2.0 * p1
+            + (p2 - p0) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t ** 2
+            + (3.0 * (p1 - p2) + p3 - p0) * t ** 3
+        )
+        far = s_map > s_tab[-1]
+        R_far = torch.where(far, R_flat, torch.ones_like(R_flat))
+        omega = torch.where(far, torch.sqrt(GM / R_far ** 3), omega)
+        return R_flat * omega
+
 
 # --------------------------
 # Composable mass models
@@ -1379,7 +1704,8 @@ class QuadratureVelocitySum(Module):
     ----------
     models : tuple of Module
         Velocity models, each exposing ``velocity(R_flat) -> Tensor`` (e.g.
-        :class:`SersicMGE`, :class:`GasSelfGrav`).  They are registered as
+        :class:`SersicMGE`, :class:`GasSelfGrav`,
+        :class:`GaussianGasSelfGrav`).  They are registered as
         child modules ``model_0``, ``model_1``, ...
     name : str, optional
         caskade module name (default ``"MultiComponentMass"``).
