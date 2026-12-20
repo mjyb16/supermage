@@ -14,7 +14,8 @@ from supermage.simulators.velocity_models import (
     core_sersic_torch_1d,
     interp1d,
     interpolate_velocity,
-    leggauss_interval,
+    MGE_DE_T_MAX,
+    MGEVelocityIntr,
     nuker_profile_torch_1d,
     sersic_profile_torch_1d,
     transform_DE,
@@ -355,31 +356,32 @@ class TestInterpolateVelocity:
 
 
 # ---------------------------------------------------------------------------
-# leggauss_interval
+# fixed DE quadrature constants of MGEVelocityIntr
 # ---------------------------------------------------------------------------
-class TestLeggaussInterval:
-    def test_integrates_polynomials_exactly(self):
-        a, b = 0.3, 2.1
-        x, w = leggauss_interval(8, t64(a), t64(b), device="cpu", dtype=F64)
-        assert x.shape[-1] == 8
-        for k in (0, 5, 7):
-            got = (w * x ** k).sum().item()
-            exact = (b ** (k + 1) - a ** (k + 1)) / (k + 1)
-            assert got == pytest.approx(exact, rel=1e-12)
+class TestFixedDEQuadrature:
+    def test_interval_and_precomputed_constants(self):
+        assert MGE_DE_T_MAX == 3.7
+        m = MGEVelocityIntr(3, "cpu", F64, quad_points=128)
+        x, w = np.polynomial.legendre.leggauss(128)
+        t = 3.7 * x
+        u = np.exp((np.pi / 2.0) * np.sinh(t))
+        wk = 3.7 * w * (np.pi / 2.0) * np.cosh(t) * u / (1.0 + u) ** 2
+        assert tuple(m._quad_u.shape) == (1, 128, 1)
+        np.testing.assert_allclose(m._quad_u.flatten().numpy(), u, rtol=1e-13)
+        np.testing.assert_allclose(m._quad_w.flatten().numpy(), wk, rtol=1e-13)
+        # int_0^inf du / (1+u)^2 = 1
+        assert m._quad_w.sum().item() == pytest.approx(1.0, abs=1e-12)
 
-    def test_batched_intervals_broadcast(self):
-        t_low = t64([0.3, 1.0])
-        t_high = t64([2.1, 3.0])
-        x, w = leggauss_interval(8, t_low, t_high, device="cpu", dtype=F64)
-        assert tuple(x.shape) == (2, 8)
-        assert tuple(w.shape) == (2, 8)
-        for k in (5, 7):
-            got = (w * x ** k).sum(dim=-1)
-            exact = (t_high ** (k + 1) - t_low ** (k + 1)) / (k + 1)
-            torch.testing.assert_close(got, exact, rtol=1e-12, atol=0.0)
-        # nodes stay inside their own interval
-        assert (x[0] > 0.3).all() and (x[0] < 2.1).all()
-        assert (x[1] > 1.0).all() and (x[1] < 3.0).all()
+    def test_scale_invariance(self):
+        # v_c is homogeneous: (R, sigma) -> k*(R, sigma) at fixed surf scales
+        # v by sqrt(k) -- no median-sigma rescaling is needed for this.
+        m = MGEVelocityIntr(3, "cpu", F64)
+        surf, sig, q = t64([3e3, 8e2, 1e2]), t64([5.0, 60.0, 900.0]), t64([0.4, 0.6, 0.8])
+        R = t64(np.geomspace(0.1, 5e3, 50))
+        args = (q, t64(1.0), t64(1.2), t64(-30.0))
+        v1 = m.radial_velocity(R, surf, sig, *args)
+        v2 = m.radial_velocity(1e3 * R, surf, 1e3 * sig, *args)
+        torch.testing.assert_close(v2, v1 * 1e3 ** 0.5, rtol=1e-12, atol=0.0)
 
 
 # ---------------------------------------------------------------------------

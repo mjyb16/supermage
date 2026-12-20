@@ -54,63 +54,12 @@ import math
 from .intensity_models import sersic_b_n
 
 
-@lru_cache(maxsize=None)
-def _leggauss_const(n, dtype, device):
-    """Cached Gauss-Legendre nodes/weights on ``[-1, 1]`` as torch tensors.
+# Half-width of the fixed double-exponential quadrature interval for the MGE
+# circular-velocity integral: Gauss-Legendre nodes on t in [-3.7, 3.7] with
+# u = exp(pi/2 sinh t), as in JamPy >= 9 ``mge_vcirc``.  Truncation error is
+# below float32 roundoff for the 1 pc - 10 kpc MGE grids (measured 2026-12-20).
+MGE_DE_T_MAX = 3.7
 
-    Parameters
-    ----------
-    n : int
-        Number of quadrature points.
-    dtype : torch.dtype
-        Tensor dtype of the returned nodes and weights.
-    device : torch.device or str
-        Device of the returned tensors.
-
-    Returns
-    -------
-    (Tensor, Tensor)
-        Nodes ``x`` and weights ``w``, each of shape ``(n,)``.  Cached with
-        ``lru_cache`` so repeated likelihood evaluations reuse the same
-        constants.
-    """
-    x_np, w_np = np.polynomial.legendre.leggauss(n)
-    return (torch.as_tensor(x_np, dtype=dtype, device = device),
-            torch.as_tensor(w_np, dtype=dtype, device = device))
-
-# 2.  Pure-Torch mapping keeps autograd alive and avoids graph breaks.
-def leggauss_interval(n, t_low, t_high, device=None, dtype=None):
-    """Gauss-Legendre nodes/weights mapped to the interval ``[t_low, t_high]``.
-
-    The affine map from ``[-1, 1]`` is done in pure Torch so autograd flows
-    through ``t_low`` / ``t_high`` and ``torch.compile`` / ``vmap`` see no
-    graph breaks.
-
-    Parameters
-    ----------
-    n : int
-        Number of quadrature points.
-    t_low, t_high : Tensor
-        Interval endpoints.  May be scalars or batched tensors; batch
-        dimensions broadcast against the node axis.
-    device, dtype : optional
-        Device/dtype of the cached ``[-1, 1]`` constants.
-
-    Returns
-    -------
-    (Tensor, Tensor)
-        Nodes and weights of shape ``(*batch, n)``.
-    """
-    x0, w0 = _leggauss_const(n, dtype, device)
-    half_const = torch.tensor(0.5, dtype=dtype, device=device)
-
-    half = half_const * (t_high - t_low)
-    mid  = half_const * (t_high + t_low)
-
-    # allow t_low / t_high to be batched – add a dim for broadcasting
-    x = half.unsqueeze(-1) * x0 + mid.unsqueeze(-1)
-    w = half.unsqueeze(-1) * w0
-    return x, w
 
 def _h_poly(t):
     """Helper function to compute the 'h' polynomial matrix used in the
@@ -327,15 +276,26 @@ class MGEVelocityIntr(Module):
         self.G = torch.tensor(G, device=device, dtype=dtype)
         self.inc = Param("inc",   shape=())
 
+        # Fixed quadrature constants, built once in float64 and cast to the
+        # model dtype: nodes u_j and the parameter-independent part of the
+        # kernel, w_j * du/dt_j / (1 + u_j)^2.  Shapes (1, Q, 1).
+        x, w = leggauss(quad_points)
+        t = torch.as_tensor(MGE_DE_T_MAX * x, dtype=torch.float64)
+        w = torch.as_tensor(MGE_DE_T_MAX * w, dtype=torch.float64)
+        u, du_dt = transform_DE(t)
+        self._quad_u = u.to(device=device, dtype=dtype).view(1, -1, 1)
+        self._quad_w = (w * du_dt / (1.0 + u) ** 2).to(device=device, dtype=dtype).view(1, -1, 1)
+
     def radial_velocity(self, R_flat,
                  surf, sigma, qintr, M_to_L,
                  inc, m_bh):
         """Evaluate the circular velocity at a 1-D set of radii.
 
-        The MGE integrand is evaluated with Gauss-Legendre quadrature after a
-        double-exponential transform of the integration variable from a
-        finite interval onto ``(0, inf)``; radii are internally rescaled by
-        the median ``sigma`` for numerical conditioning.  The black-hole term
+        The MGE integrand is evaluated with Gauss-Legendre quadrature on the
+        fixed interval ``t in [-MGE_DE_T_MAX, MGE_DE_T_MAX]`` (= 3.7, as in
+        JamPy >= 9) after the double-exponential transform
+        ``u = exp(pi/2 sinh t)`` onto ``(0, inf)``; nodes and weights are
+        precomputed in ``__init__``.  The black-hole term
         ``G * 10**m_bh * R^2 / (R^2 + soft^2)^{3/2}`` is added in quadrature.
 
         Parameters
@@ -352,75 +312,35 @@ class MGEVelocityIntr(Module):
         Tensor, shape (N,)
             Circular velocity at each radius [km/s for the default ``G``].
         """
-        # --- Type-Safe Constants Definition ---
-        # Define EVERY float literal as a tensor to prevent silent promotion.
+        # Every float literal is a tensor in the model dtype (no silent promotion).
         _p5 = torch.tensor(0.5, device=self.device, dtype=self.dtype)
-        _1 = torch.tensor(1.0, device=self.device, dtype=self.dtype)
         _2 = torch.tensor(2.0, device=self.device, dtype=self.dtype)
         _10 = torch.tensor(10.0, device=self.device, dtype=self.dtype)
         _pi = torch.tensor(np.pi, device=self.device, dtype=self.dtype)
-        _1e_7 = torch.tensor(1e-7, device=self.device, dtype=self.dtype)
-        _1e3 = torch.tensor(1e3, device=self.device, dtype=self.dtype)
         _neg_1p5 = torch.tensor(-1.5, device=self.device, dtype=self.dtype)
-        # --- End Constants Definition ---
 
-        sqrt_2pi = torch.sqrt(_2 * _pi)
         qobs = torch.sqrt(qintr**2 * (torch.sin(inc))**2 + (torch.cos(inc))**2)
-        mass_density = surf * M_to_L * qobs / (qintr * sigma * sqrt_2pi)
+        mass_density = surf * M_to_L * qobs / (qintr * sigma * torch.sqrt(_2 * _pi))
 
-        N_points = R_flat.shape[0]
+        R_i = R_flat.view(-1, 1, 1)                 # (N,1,1)
+        u_j = self._quad_u                          # (1,Q,1)
+        sigma_mat = sigma.view(1, 1, -1)            # (1,1,C)
+        qintr_mat = qintr.view(1, 1, -1)            # (1,1,C)
+        mass_den_mat = mass_density.view(1, 1, -1)  # (1,1,C)
 
-        # Scale by median sigma
-        scale = sigma.quantile(q=0.5)
-        sigma_sc = sigma / scale
-        R_sc = R_flat / scale
-        soft_sc = self.soft / scale
-
-        mds = sigma_sc.quantile(q=0.5)
-        mxs = torch.max(sigma_sc)
-
-        xlim = (torch.arcsinh(torch.log(_1e_7 * mds) * _2 / _pi),
-                torch.arcsinh(torch.log(_1e3 * mxs) * _2 / _pi))
-
-        # --- Gauss–Legendre on [0,1] ---
-        lo, hi = xlim
-        t_1d, w_1d = leggauss_interval(self.quad_points, lo, hi, device=self.device, dtype=self.dtype)
-
-        # --- Double-exponential transform t->u in (0,∞) ---
-        u_1d, du_1d = transform_DE(t_1d)
-
-        R_i = R_sc.view(-1, 1, 1)                     # (N,1,1)
-        u_j = u_1d.view(1, -1, 1)                    # (1,Q,1)
-        w_j = w_1d.view(1, -1, 1)                    # (1,Q,1)
-        du_j = du_1d.view(1, -1, 1)                    # (1,Q,1)
-
-        sigma_mat = sigma_sc.view(1, 1, -1)         # (1,1,C)
-        qintr_mat = qintr.view(1, 1, -1)           # (1,1,C)
-        mass_den_mat = mass_density.view(1, 1, -1)     # (1,1,C)
-
-        # ---- kernel -----------------------------------------------------------------
-        one_plus = _1 + u_j
+        # ---- kernel; the w * du/dt / (1+u)^2 factor is precomputed ----------------
         exp_val = torch.exp(-_p5 * R_i.pow(_2) /
-                             (sigma_mat.pow(_2) * one_plus))
+                            (sigma_mat.pow(_2) * (u_j + 1)))
+        term = qintr_mat * mass_den_mat * exp_val / torch.sqrt(qintr_mat.pow(_2) + u_j)
 
-        denom = one_plus.pow(_2) * torch.sqrt(qintr_mat.pow(_2) + u_j)
+        # ---- quadrature & component sums ------------------------------------------
+        integral_val = (term * self._quad_w).sum(dim=1).sum(dim=1)
 
-        term = (qintr_mat * mass_den_mat * exp_val) / denom
-        weighted = term * du_j * w_j
+        vc2_mge = _2 * _pi * self.G * integral_val
+        vc2_bh = self.G * _10**m_bh * (R_flat**_2 + self.soft**_2).pow(_neg_1p5)
 
-        # ---- quadrature & component sums -------------------------------------------
-        integral_val = weighted.sum(dim=1).sum(dim=1)
+        return R_flat * torch.sqrt(vc2_mge + vc2_bh)
 
-        # ---- finish exactly as before ----------------------------------------------
-        vc2_mge_factor = _2 * _pi * self.G * (scale**_2)
-        vc2_mge = vc2_mge_factor * integral_val
-
-        vc2_bh = self.G * _10**m_bh / scale * (R_sc**_2 + soft_sc**_2).pow(_neg_1p5)
-
-        v_rot_flat = R_sc * torch.sqrt(vc2_mge + vc2_bh)
-
-        return v_rot_flat
-        
     @forward
     def velocity(
         self,
