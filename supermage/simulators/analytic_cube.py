@@ -29,7 +29,9 @@ import math, torch
 from caskade import Module, Param, forward            # same import style you use
 import torch.nn.functional as F
 from supermage.utils.doppler_velocities import create_velocity_grid_stable
-from supermage.simulators.velocity_scatter import scatter_quantiles_along_v
+from supermage.simulators.velocity_scatter import (
+    scatter_quantiles_along_v, erf_channel_integrate, VELOCITY_BINNING_MODES,
+)
 # ----------------------------------------------------------------------
 # Helper: equal-probability Gaussian abscissae -------------------------
 # ----------------------------------------------------------------------
@@ -147,6 +149,16 @@ class AnalyticInverse(Module):
         Spatial oversampling factor of the internal hi-res grid.
     oversamp_v : int, optional
         Velocity oversampling factor of the internal hi-res grid.
+    velocity_binning : {"quantile", "erf", "erf_grad"}, optional
+        How each pixel's Gaussian line is integrated over the channels.
+        ``"quantile"`` (default, production behaviour): ``K_vel`` equal-flux
+        points scattered onto an ``oversamp_v``-times finer velocity grid.
+        ``"erf"``: closed-form channel integral (CDF difference at the channel
+        edges); ``K_vel``, ``oversamp_v`` and ``chunk_v`` are then unused and
+        no hi-res velocity cube is allocated. ``"erf_grad"``: as ``"erf"`` with
+        the sub-pixel velocity-gradient variance added to ``sigma^2`` (see
+        :func:`supermage.simulators.velocity_scatter.erf_channel_integrate`).
+        Can also be switched after construction via the attribute.
     chunk_v : int, optional
         Reserved for chunked processing (currently unused here).
     device, dtype :
@@ -170,6 +182,7 @@ class AnalyticInverse(Module):
         oversamp_xy: int = 4,
         oversamp_v: int = 4,
         chunk_v: int | None = None,
+        velocity_binning: str = "quantile",
         device: str = "cuda",
         dtype: torch.dtype = torch.float32,
         line: float = 230.538,
@@ -211,6 +224,10 @@ class AnalyticInverse(Module):
 
         self.K_vel   = int(K_vel)
         self.chunk_v = int(chunk_v) if (chunk_v is not None) else None
+        if velocity_binning not in VELOCITY_BINNING_MODES:
+            raise ValueError(f"velocity_binning must be one of {VELOCITY_BINNING_MODES}, "
+                             f"got {velocity_binning!r}")
+        self.velocity_binning = velocity_binning
 
         # Spatial grids
         self.pixscale_lo = float(pixel_scale_arcsec)
@@ -334,6 +351,22 @@ class AnalyticInverse(Module):
         v_circ = self.velocity_model.velocity(R)
         cos_theta = x_gal / (R + 1e-12)
         v_los = v_circ * torch.sin(inclination) * cos_theta + velocity_shift
+
+        if self.velocity_binning != "quantile":
+            # closed-form channel integral: no hi-res velocity cube
+            cube_lo = erf_channel_integrate(
+                v_los, I_map, line_broadening,
+                vel0_lo=self.vel0_lo, dv_lo=self.dv_lo, Nv_lo=self.Nv_lo,
+                N_pix_lo=self.N_pix_lo, oversamp_xy=self.oversamp_xy,
+                subpixel_gradient=(self.velocity_binning == "erf_grad"),
+            )
+            if return_intermediates:
+                return cube_lo, {
+                    "I_map": I_map, "v_los": v_los, "R": R,
+                    "x_gal": x_gal, "y_gal": y_gal,
+                    "x_sky": self.xsky, "y_sky": self.ysky,
+                }
+            return cube_lo
 
         # Allocate hi-res cube
         cube_hi = torch.zeros(

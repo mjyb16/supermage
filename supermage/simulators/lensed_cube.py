@@ -24,7 +24,9 @@ import caustics
 from caustics.light import Pixelated
 from torch.nn.functional import avg_pool2d, conv2d
 
-from supermage.simulators.velocity_scatter import scatter_quantiles_along_v
+from supermage.simulators.velocity_scatter import (
+    scatter_quantiles_along_v, erf_channel_integrate, VELOCITY_BINNING_MODES,
+)
 
 
 class CubeLens(Module):
@@ -198,6 +200,16 @@ class AnalyticLens(Module):
         Gaussian quantile sub-channels per pixel.
     oversamp_xy, oversamp_v : int, optional
         Spatial / velocity oversampling of the internal hi-res grid.
+    velocity_binning : {"quantile", "erf", "erf_grad"}, optional
+        How each pixel's Gaussian line is integrated over the channels.
+        ``"quantile"`` (default, production behaviour): ``K_vel`` equal-flux
+        points scattered onto an ``oversamp_v``-times finer velocity grid.
+        ``"erf"``: closed-form channel integral (CDF difference at the channel
+        edges); ``K_vel``, ``oversamp_v`` and ``chunk_v`` are then unused and
+        no hi-res velocity cube is allocated. ``"erf_grad"``: as ``"erf"`` with
+        the sub-pixel velocity-gradient variance added to ``sigma^2`` (see
+        :func:`supermage.simulators.velocity_scatter.erf_channel_integrate`).
+        Can also be switched after construction via the attribute.
     chunk_v : int, optional
         If set, process the hi-res grid in spatial tiles (reduces peak
         memory; rarely needed).
@@ -223,6 +235,7 @@ class AnalyticLens(Module):
         oversamp_xy: int = 4,      # spatial oversampling for box-filtering
         oversamp_v : int = 4,      # velocity oversampling for box-filtering
         chunk_v: int | None = None,# optional: process velocity axis in chunks of this many hi-res planes
+        velocity_binning: str = "quantile",
         device: str = "cuda",
         dtype : torch.dtype = torch.float32,
         line  : float,
@@ -262,6 +275,10 @@ class AnalyticLens(Module):
 
         self.K_vel = int(K_vel)
         self.chunk_v = int(chunk_v) if (chunk_v is not None) else None
+        if velocity_binning not in VELOCITY_BINNING_MODES:
+            raise ValueError(f"velocity_binning must be one of {VELOCITY_BINNING_MODES}, "
+                             f"got {velocity_binning!r}")
+        self.velocity_binning = velocity_binning
 
         # Spatial grids (image plane), high-res
         self.pixscale_lo = float(pixel_scale_arcsec)
@@ -411,6 +428,18 @@ class AnalyticLens(Module):
         _bad = ~(torch.isfinite(I_map) & torch.isfinite(v_los))
         I_map = torch.where(_bad, torch.zeros_like(I_map), I_map)
         v_los = torch.where(_bad, torch.zeros_like(v_los), v_los)
+
+        if self.velocity_binning != "quantile":
+            # closed-form channel integral: no hi-res velocity cube
+            cube_lo = erf_channel_integrate(
+                v_los, I_map, line_broadening,
+                vel0_lo=self.vel0_lo, dv_lo=self.dv_lo, Nv_lo=self.Nv_lo,
+                N_pix_lo=self.N_pix_lo, oversamp_xy=self.oversamp_xy,
+                subpixel_gradient=(self.velocity_binning == "erf_grad"),
+            )
+            if return_intermediates:
+                return cube_lo, {"I_map": I_map, "v_los": v_los}
+            return cube_lo
 
         # Allocate hi-res cube
         cube_hi = torch.zeros(self.Nv_hi, self.N_pix_hi, self.N_pix_hi,
