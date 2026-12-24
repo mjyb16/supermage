@@ -159,6 +159,49 @@ class SersicDisk2D(Module):
         return torch.where(pos, prof, torch.ones_like(prof))
 
 
+class TruncatedExponentialDisk2D(Module):
+    """Exponential thin-disk profile with a smooth outer truncation.
+
+    ``I(R) = exp(-R / scale) * 0.5 * erfc((R - r_trunc) / (sqrt(2) * w_trunc))``
+
+    i.e. an exponential multiplied by a step at ``r_trunc`` that has been
+    smoothed by a Gaussian of width ``w_trunc``.  The normalization is left to
+    the downstream flux calibration.  Limits: ``r_trunc`` far outside the
+    field gives the plain :class:`ExponentialDisk2D`; ``scale >> r_trunc``
+    gives a flat-topped disk with a soft edge; ``w_trunc -> 0`` is a hard
+    cut-off (keep ``w_trunc`` at or above the sub-pixel spacing of the cube,
+    otherwise the edge is undersampled).
+
+    caskade Params: ``scale`` — exponential scale length [pc]; ``r_trunc`` —
+    truncation radius, where the taper equals 1/2 [pc]; ``w_trunc`` — Gaussian
+    width of the truncation edge [pc].
+    """
+    def __init__(self):
+        super().__init__()
+        self.scale = Param("scale", None)              # pc
+        self.r_trunc = Param("r_trunc", None)          # pc
+        self.w_trunc = Param("w_trunc", None)          # pc
+
+    @forward
+    def brightness(self, R_map, scale=None, r_trunc=None, w_trunc=None):
+        """Evaluate the truncated exponential.
+
+        Parameters
+        ----------
+        R_map : Tensor
+            Intrinsic radii [pc]; any shape (typically ``(H, W)``).
+        scale, r_trunc, w_trunc : optional
+            The shape Params [pc], filled by caskade.
+
+        Returns
+        -------
+        Tensor
+            Relative brightness, same shape as ``R_map``.
+        """
+        taper = 0.5 * torch.special.erfc((R_map - r_trunc) / (math.sqrt(2.0) * w_trunc))
+        return torch.exp(-R_map / scale) * taper
+
+
 def cutoff(r, start, end, device = "cuda"):
     """Boolean mask that zeroes a surface-brightness profile inside an annulus.
 
